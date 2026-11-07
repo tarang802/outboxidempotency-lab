@@ -1,7 +1,8 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { withTx, type Db } from '../db/pool.js';
 import { failpoint, isCrash } from '../failpoints.js';
-import { createOrder, parseCreateOrder } from './orders.js';
+import { IDEMPOTENCY_HEADER, isValidKey, requestFingerprint, runIdempotent } from './idempotency.js';
+import { createOrder, parseCreateOrder, type HandlerResult } from './orders.js';
 
 export interface AppOptions {
   db: Db;
@@ -30,8 +31,26 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     const input = parseCreateOrder(req.body);
     if ('error' in input) return reply.code(400).send({ error: 'invalid_request', message: input.error });
     const tenantId = tenantOf(req);
+    const key = req.headers[IDEMPOTENCY_HEADER];
 
-    const result = await withTx(db, (tx) => createOrder(tx, tenantId, input));
+    let result: HandlerResult;
+    if (key === undefined) {
+      // Plain path: no retry protection. Kept for the overhead comparison.
+      result = await withTx(db, (tx) => createOrder(tx, tenantId, input));
+    } else {
+      if (typeof key !== 'string' || !isValidKey(key)) {
+        return reply
+          .code(400)
+          .send({ error: 'invalid_request', message: 'Idempotency-Key must be 1-255 printable ASCII characters' });
+      }
+      const r = await runIdempotent(
+        db,
+        { tenantId, key, fingerprint: requestFingerprint(req.method, req.url, req.body) },
+        (tx) => createOrder(tx, tenantId, input),
+      );
+      if (r.replayed) reply.header('idempotent-replayed', 'true');
+      result = r;
+    }
 
     try {
       failpoint('api.after_commit_before_response');
