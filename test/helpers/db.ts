@@ -40,10 +40,11 @@ export async function createTestDb(poolSize = 40): Promise<TestDb> {
 }
 
 export async function truncateAll(pool: Db): Promise<void> {
+  // DELETE beats TRUNCATE on tables this small.
   await pool.query(`
-    TRUNCATE delivery_attempts, deliveries, subscriptions, endpoints, outbox,
-             idempotency_keys, orders, processed_events, receiver_effects
-    RESTART IDENTITY CASCADE`);
+    DELETE FROM delivery_attempts; DELETE FROM deliveries; DELETE FROM subscriptions;
+    DELETE FROM endpoints; DELETE FROM outbox; DELETE FROM idempotency_keys;
+    DELETE FROM orders; DELETE FROM processed_events; DELETE FROM receiver_effects;`);
 }
 
 export async function count(pool: Db, sql: string, params: unknown[] = []): Promise<number> {
