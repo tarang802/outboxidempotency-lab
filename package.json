@@ -1,0 +1,41 @@
+{
+  "name": "outbox-idempotency-lab",
+  "version": "0.1.0",
+  "description": "Order service and webhook delivery platform that proves idempotent requests, a transactional outbox and at-least-once webhook delivery by crashing every step.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tarang802/outboxidempotency-lab.git"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "migrate": "tsx src/db/migrate.ts",
+    "start": "tsx src/main.ts",
+    "receiver": "tsx src/receiver/main.ts",
+    "test": "vitest run",
+    "test:failure": "vitest run test/crash-matrix.test.ts",
+    "exp:load": "tsx experiments/load.ts",
+    "exp:polling": "tsx experiments/polling.ts",
+    "exp:fairness": "tsx experiments/fairness.ts",
+    "exp:ordering": "tsx experiments/ordering.ts",
+    "exp:idempotency": "tsx experiments/idempotency-overhead.ts",
+    "exp:wal": "tsx experiments/wal-slot.ts"
+  },
+  "dependencies": {
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "@types/pg": "^8.23.1",
+    "fast-check": "^4.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  }
+}
