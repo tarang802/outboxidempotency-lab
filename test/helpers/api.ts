@@ -8,11 +8,11 @@ export interface RunningApi {
 }
 
 /** A real listening API, so crashes surface to the client as dropped connections. */
-export async function startApi(db: Db): Promise<RunningApi> {
+export async function startApi(db: Db, host = '127.0.0.1'): Promise<RunningApi & { port: number }> {
   const app = buildApp({ db });
-  await app.listen({ port: 0, host: '127.0.0.1' });
+  await app.listen({ port: 0, host });
   const { port } = app.server.address() as AddressInfo;
-  return { url: `http://127.0.0.1:${port}`, close: () => app.close() };
+  return { url: `http://127.0.0.1:${port}`, port, close: () => app.close() };
 }
 
 export interface PostResult {
