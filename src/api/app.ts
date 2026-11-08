@@ -3,6 +3,7 @@ import { withTx, type Db } from '../db/pool.js';
 import { failpoint, isCrash } from '../failpoints.js';
 import { IDEMPOTENCY_HEADER, isValidKey, requestFingerprint, runIdempotent } from './idempotency.js';
 import { createOrder, parseCreateOrder, type HandlerResult } from './orders.js';
+import { registerWebhookRoutes } from './webhooks.js';
 
 export interface AppOptions {
   db: Db;
@@ -60,6 +61,8 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
     return reply.code(result.status).send(result.body);
   });
+
+  registerWebhookRoutes(app, db);
 
   app.setErrorHandler((err, _req, reply) => {
     if (isCrash(err)) return crashConnection(reply);
