@@ -22,6 +22,9 @@ export async function createTestDb(poolSize = 40): Promise<TestDb> {
   }
   const url = dbUrl(name);
   const pool = createPool(url, poolSize);
+  // Open connections up front: SCRAM auth on a burst of new connections is slow
+  // enough to trip short delivery timeouts in the first test.
+  await Promise.all(Array.from({ length: Math.min(poolSize, 20) }, () => pool.query('SELECT 1')));
   return {
     name,
     url,

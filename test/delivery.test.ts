@@ -15,8 +15,9 @@ let loops: Loop[] = [];
 
 const fast: WorkerOptions = {
   pollMs: 10,
-  timeoutMs: 1_000,
-  leaseMs: 2_000,
+  // Wide margin: a cold pool (SCRAM auth on fresh connections) can stall the first requests.
+  timeoutMs: 3_000,
+  leaseMs: 4_000,
   maxAttempts: 6,
   backoff: { baseMs: 10, capMs: 40 },
   // Breaker behaviour has its own tests; keep it out of the way here.
@@ -224,7 +225,7 @@ describe('guarantee: duplicate deliveries carry the same event ID', () => {
     const e = await endpoint('dup');
     await seedOrders(db.pool, 10);
     failpoints.arm('delivery.after_response_before_record', { times: 4 });
-    run({ ...fast, leaseMs: 300 });
+    run({ ...fast, timeoutMs: 1_500, leaseMs: 1_600 });
     await waitFor(settled, { what: 'deliveries settled after crashes' });
 
     const s = receiver.stats('dup');

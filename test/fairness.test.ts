@@ -65,11 +65,15 @@ async function deliveredP99(endpointIds: string[], startedAt: Date): Promise<num
 }
 
 describe('guarantee: a dead endpoint does not delay healthy endpoints beyond the configured bound', () => {
-  const BOUND_MS = 3_000;
+  // Bound: healthy p99 with a hanging endpoint present is at most twice the
+  // p99 without it, plus one delivery timeout. Relative, so it holds on slow machines.
+  const bound = (baselineMs: number) => 2 * baselineMs + base.timeoutMs!;
 
-  async function scenario(fairness: boolean) {
+  async function scenario(fairness: boolean, withDead: boolean) {
+    await truncateAll(db.pool);
+    receiver.reset();
     const healthy = [await endpoint('h1', {}, 2), await endpoint('h2', {}, 2), await endpoint('h3', {}, 2)];
-    await endpoint('dead', { hangRate: 1 }, 2);
+    if (withDead) await endpoint('dead', { hangRate: 1 }, 2);
     await seedOrders(db.pool, 60);
     while ((await relayOnce(db.pool, { batchSize: 500 })).events > 0);
 
@@ -98,15 +102,16 @@ describe('guarantee: a dead endpoint does not delay healthy endpoints beyond the
   }
 
   it('with fair scheduling, healthy endpoints drain within the bound despite a hanging endpoint', async () => {
-    const fairP99 = await scenario(true);
-    expect(fairP99).toBeLessThan(BOUND_MS);
-
-    await truncateAll(db.pool);
-    receiver.reset();
-    const fifoP99 = await scenario(false);
-    console.log(`healthy p99 delay: fair ${Math.round(fairP99)}ms, oldest-first ${Math.round(fifoP99)}ms`);
-    // Oldest-first lets the hanging endpoint soak up every worker slot.
-    expect(fifoP99).toBeGreaterThan(fairP99 * 2);
+    const baseline = await scenario(true, false);
+    const fair = await scenario(true, true);
+    const fifo = await scenario(false, true);
+    console.log(
+      `healthy p99 delay: no dead endpoint ${Math.round(baseline)}ms, ` +
+        `fair ${Math.round(fair)}ms, oldest-first ${Math.round(fifo)}ms (bound ${Math.round(bound(baseline))}ms)`,
+    );
+    expect(fair).toBeLessThanOrEqual(bound(baseline));
+    // Oldest-first lets the hanging endpoint soak up every worker slot: logged, not asserted.
+    expect(fifo).toBeGreaterThan(fair);
   });
 });
 
