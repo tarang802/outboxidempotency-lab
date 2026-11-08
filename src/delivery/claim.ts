@@ -4,7 +4,6 @@ export interface ClaimOptions {
   workerId: string;
   limit: number;
   leaseMs: number;
-  maxAttempts: number;
 }
 
 export interface ClaimedDelivery {
@@ -47,9 +46,10 @@ const DUE = `
 /**
  * A lease that expired after the final allowed attempt means the worker died
  * on its last try. Without this sweep that delivery would be retried forever.
+ * Workers run it periodically, not on every claim.
  */
-export async function sweepExhaustedLeases(tx: Tx, maxAttempts: number): Promise<number> {
-  const res = await tx.query(
+export async function sweepExhaustedLeases(db: Db | Tx, maxAttempts: number): Promise<number> {
+  const res = await db.query(
     `UPDATE deliveries
      SET status = 'dead', last_error = 'worker lost during the final attempt',
          lease_owner = NULL, lease_expires_at = NULL
@@ -61,36 +61,16 @@ export async function sweepExhaustedLeases(tx: Tx, maxAttempts: number): Promise
   return res.rowCount ?? 0;
 }
 
-/** Leases the given (already locked) deliveries and opens an attempt row for each. */
+/**
+ * Leases the given (already locked) deliveries and opens an attempt row for
+ * each, in one statement. Any earlier attempt row with no outcome belonged to
+ * a worker that died after sending; it is marked as such.
+ */
 export async function lease(tx: Tx, ids: number[], opts: ClaimOptions): Promise<ClaimedDelivery[]> {
   if (ids.length === 0) return [];
-  const leased = await tx.query<{ id: number; attempt_count: number }>(
-    `UPDATE deliveries
-     SET lease_owner = $2,
-         lease_expires_at = now() + make_interval(secs => $3::double precision / 1000),
-         attempt_count = attempt_count + 1
-     WHERE id = ANY($1::bigint[])
-     RETURNING id, attempt_count`,
-    [ids, opts.workerId, opts.leaseMs],
-  );
-
-  // An attempt row with no outcome belongs to a worker that died after sending.
-  await tx.query(
-    `UPDATE delivery_attempts
-     SET error = 'worker lost before recording the result'
-     WHERE delivery_id = ANY($1::bigint[]) AND duration_ms IS NULL AND http_status IS NULL AND error IS NULL`,
-    [ids],
-  );
-
-  const attempts = await tx.query<{ id: number; delivery_id: number; attempt_no: number }>(
-    `INSERT INTO delivery_attempts (delivery_id, attempt_no)
-     SELECT * FROM unnest($1::bigint[], $2::int[])
-     RETURNING id, delivery_id, attempt_no`,
-    [leased.rows.map((r) => r.id), leased.rows.map((r) => r.attempt_count)],
-  );
-  const attemptByDelivery = new Map(attempts.rows.map((a) => [a.delivery_id, a]));
-
-  const details = await tx.query<{
+  const { rows } = await tx.query<{
+    attempt_id: number;
+    attempt_no: number;
     id: number;
     event_id: string;
     endpoint_id: string;
@@ -102,33 +82,49 @@ export async function lease(tx: Tx, ids: number[], opts: ClaimOptions): Promise<
     payload: unknown;
     created_at: Date;
   }>(
-    `SELECT d.id, d.event_id, d.endpoint_id, d.ordering_key,
+    `WITH leased AS (
+       UPDATE deliveries
+       SET lease_owner = $2,
+           lease_expires_at = now() + make_interval(secs => $3::double precision / 1000),
+           attempt_count = attempt_count + 1
+       WHERE id = ANY($1::bigint[])
+       RETURNING id, attempt_count
+     ),
+     orphaned AS (
+       UPDATE delivery_attempts
+       SET error = 'worker lost before recording the result'
+       WHERE delivery_id = ANY($1::bigint[]) AND duration_ms IS NULL AND http_status IS NULL AND error IS NULL
+     ),
+     opened AS (
+       INSERT INTO delivery_attempts (delivery_id, attempt_no)
+       SELECT id, attempt_count FROM leased
+       RETURNING id, delivery_id, attempt_no
+     )
+     SELECT a.id AS attempt_id, a.attempt_no,
+            d.id, d.event_id, d.endpoint_id, d.ordering_key,
             e.url, e.secret_current, e.secret_previous,
             o.event_type, o.payload, o.created_at
-     FROM deliveries d
+     FROM opened a
+     JOIN deliveries d ON d.id = a.delivery_id
      JOIN endpoints e ON e.id = d.endpoint_id
      JOIN outbox o ON o.event_id = d.event_id
-     WHERE d.id = ANY($1::bigint[])
      ORDER BY d.outbox_id`,
-    [ids],
+    [ids, opts.workerId, opts.leaseMs],
   );
 
-  return details.rows.map((r) => {
-    const a = attemptByDelivery.get(r.id)!;
-    return {
-      id: r.id,
-      eventId: r.event_id,
-      endpointId: r.endpoint_id,
-      attemptNo: a.attempt_no,
-      attemptId: a.id,
-      url: r.url,
-      secrets: r.secret_previous ? [r.secret_current, r.secret_previous] : [r.secret_current],
-      eventType: r.event_type,
-      payload: r.payload,
-      eventCreatedAt: r.created_at,
-      orderingKey: r.ordering_key,
-    };
-  });
+  return rows.map((r) => ({
+    id: r.id,
+    eventId: r.event_id,
+    endpointId: r.endpoint_id,
+    attemptNo: r.attempt_no,
+    attemptId: r.attempt_id,
+    url: r.url,
+    secrets: r.secret_previous ? [r.secret_current, r.secret_previous] : [r.secret_current],
+    eventType: r.event_type,
+    payload: r.payload,
+    eventCreatedAt: r.created_at,
+    orderingKey: r.ordering_key,
+  }));
 }
 
 export interface FairClaimOptions extends ClaimOptions {
@@ -151,7 +147,6 @@ export interface FairClaimOptions extends ClaimOptions {
  */
 export async function claimFair(db: Db, opts: FairClaimOptions): Promise<ClaimedDelivery[]> {
   return withTx(db, async (tx) => {
-    await sweepExhaustedLeases(tx, opts.maxAttempts);
     // At-capacity endpoints are filtered here only as a hint, so they do not
     // crowd the LIMIT window; the authoritative count comes after the lock.
     const { rows: locked } = await tx.query<{ id: string }>(
@@ -202,34 +197,36 @@ export async function claimFair(db: Db, opts: FairClaimOptions): Promise<Claimed
         }
       }
     }
+    const dealtTo = endpoints.filter((e) => share.get(e.id)! > 0);
 
-    const ids: number[] = [];
-    const served: string[] = [];
-    for (const e of endpoints) {
-      const n = share.get(e.id)!;
-      if (n === 0) continue;
-      const { rows } = await tx.query<{ id: number }>(
-        `SELECT d.id FROM deliveries d
-         WHERE d.endpoint_id = $1 AND ${DUE}
+    // Each endpoint's share in one statement.
+    const { rows } = await tx.query<{ id: number; endpoint_id: string }>(
+      `SELECT x.id, x.endpoint_id
+       FROM unnest($1::uuid[], $2::int[]) AS s(endpoint_id, n)
+       CROSS JOIN LATERAL (
+         SELECT d.id, d.endpoint_id FROM deliveries d
+         WHERE d.endpoint_id = s.endpoint_id AND ${DUE}
          ORDER BY d.next_attempt_at, d.id
-         LIMIT $2
-         FOR UPDATE SKIP LOCKED`,
-        [e.id, n],
-      );
-      if (rows.length > 0) served.push(e.id);
-      ids.push(...rows.map((r) => r.id));
-    }
+         LIMIT s.n
+         FOR UPDATE OF d SKIP LOCKED
+       ) x`,
+      [dealtTo.map((e) => e.id), dealtTo.map((e) => share.get(e.id)!)],
+    );
+    const served = [...new Set(rows.map((r) => r.endpoint_id))];
     if (served.length > 0) {
       await tx.query('UPDATE endpoints SET last_claimed_at = clock_timestamp() WHERE id = ANY($1::uuid[])', [served]);
     }
-    return lease(tx, ids, opts);
+    return lease(
+      tx,
+      rows.map((r) => r.id),
+      opts,
+    );
   });
 }
 
 /** Oldest-due-first across all endpoints. No per-endpoint limits. */
 export async function claimFifo(db: Db, opts: ClaimOptions): Promise<ClaimedDelivery[]> {
   return withTx(db, async (tx) => {
-    await sweepExhaustedLeases(tx, opts.maxAttempts);
     const { rows } = await tx.query<{ id: number }>(
       `SELECT d.id FROM deliveries d
        WHERE ${DUE}

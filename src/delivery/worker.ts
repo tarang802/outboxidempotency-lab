@@ -4,7 +4,7 @@ import { failpoint, isCrash } from '../failpoints.js';
 import { sleep, startLoop, type Loop } from '../loop.js';
 import { signRequest } from '../signing/index.js';
 import { DEFAULT_BACKOFF, fullJitterDelay, type BackoffOptions } from './backoff.js';
-import { claimFair, claimFifo, type ClaimOptions, type ClaimedDelivery } from './claim.js';
+import { claimFair, claimFifo, sweepExhaustedLeases, type ClaimOptions, type ClaimedDelivery } from './claim.js';
 
 export interface WorkerOptions {
   workerId?: string;
@@ -42,6 +42,10 @@ type Resolved = Required<Omit<WorkerOptions, 'onError'>> & Pick<WorkerOptions, '
 
 function resolve(opts: WorkerOptions): Resolved {
   const timeoutMs = opts.timeoutMs ?? 10_000;
+  if (opts.leaseMs !== undefined && opts.leaseMs <= timeoutMs) {
+    // Otherwise a slow request outlives its lease and another worker sends it again.
+    throw new Error(`leaseMs (${opts.leaseMs}) must be greater than timeoutMs (${timeoutMs})`);
+  }
   return {
     workerId: opts.workerId ?? `worker-${randomUUID().slice(0, 8)}`,
     concurrency: opts.concurrency ?? 16,
@@ -186,13 +190,16 @@ async function attempt(db: Db, d: ClaimedDelivery, opts: Resolved): Promise<void
 }
 
 function claim(db: Db, opts: Resolved, limit: number): Promise<ClaimedDelivery[]> {
-  const base: ClaimOptions = { workerId: opts.workerId, limit, leaseMs: opts.leaseMs, maxAttempts: opts.maxAttempts };
+  const base: ClaimOptions = { workerId: opts.workerId, limit, leaseMs: opts.leaseMs };
   return opts.fairness ? claimFair(db, { ...base, breakerThreshold: opts.breaker.threshold }) : claimFifo(db, base);
 }
 
-/** One claim, send and record cycle. Returns how many deliveries were attempted. */
+const SWEEP_EVERY_MS = 1_000;
+
+/** One sweep, claim, send and record cycle. Returns how many deliveries were attempted. */
 export async function deliverDue(db: Db, options: WorkerOptions = {}): Promise<number> {
   const opts = resolve(options);
+  await sweepExhaustedLeases(db, opts.maxAttempts);
   const batch = await claim(db, opts, opts.concurrency);
   await Promise.all(batch.map((d) => attempt(db, d, opts)));
   return batch.length;
@@ -206,7 +213,12 @@ export function startWorker(db: Db, options: WorkerOptions = {}): Loop {
   const opts = resolve(options);
   return startLoop(async (signal) => {
     const inflight = new Set<Promise<void>>();
+    let lastSweep = 0;
     while (!signal.aborted) {
+      if (Date.now() - lastSweep >= SWEEP_EVERY_MS) {
+        lastSweep = Date.now();
+        await sweepExhaustedLeases(db, opts.maxAttempts).catch((err) => opts.onError?.(err));
+      }
       const free = opts.concurrency - inflight.size;
       let claimed = 0;
       if (free > 0) {
