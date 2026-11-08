@@ -22,10 +22,27 @@ export interface ClaimedDelivery {
   orderingKey: string | null;
 }
 
+/**
+ * A delivery is due when its retry time has come and nobody holds its lease.
+ * For an endpoint in `ordered` mode it must also be the oldest unfinished
+ * delivery for its ordering_key, so at most one per key is in flight and later
+ * events wait behind a failing one. A dead delivery no longer blocks its key.
+ */
 const DUE = `
   d.status IN ('pending', 'failed')
   AND d.next_attempt_at <= now()
-  AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())`;
+  AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
+  AND (
+    d.ordering_key IS NULL
+    OR NOT EXISTS (SELECT 1 FROM endpoints oe WHERE oe.id = d.endpoint_id AND oe.ordering_mode = 'ordered')
+    OR NOT EXISTS (
+      SELECT 1 FROM deliveries p
+      WHERE p.endpoint_id = d.endpoint_id
+        AND p.ordering_key = d.ordering_key
+        AND p.outbox_id < d.outbox_id
+        AND p.status IN ('pending', 'failed')
+    )
+  )`;
 
 /**
  * A lease that expired after the final allowed attempt means the worker died
