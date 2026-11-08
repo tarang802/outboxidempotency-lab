@@ -40,6 +40,9 @@ export interface EndpointStats {
   /** Duplicates the dedupe table turned away. */
   dedupedSkips: number;
   statuses: Record<number, number>;
+  inFlight: number;
+  /** Highest number of requests this endpoint was handling at once. */
+  maxInFlight: number;
 }
 
 export interface Receiver {
@@ -71,7 +74,16 @@ interface State {
 }
 
 function emptyStats(): EndpointStats {
-  return { requests: 0, rejectedSignatures: 0, acceptedEvents: 0, duplicateDeliveries: 0, dedupedSkips: 0, statuses: {} };
+  return {
+    requests: 0,
+    rejectedSignatures: 0,
+    acceptedEvents: 0,
+    duplicateDeliveries: 0,
+    dedupedSkips: 0,
+    statuses: {},
+    inFlight: 0,
+    maxInFlight: 0,
+  };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -103,6 +115,12 @@ export async function startReceiver(opts: ReceiverOptions): Promise<Receiver> {
     const s = state(req.params.name);
     const b = s.behaviour;
     s.stats.requests += 1;
+    s.stats.inFlight += 1;
+    s.stats.maxInFlight = Math.max(s.stats.maxInFlight, s.stats.inFlight);
+    // Counts until the client is gone, whether we answered, hung or slow-closed.
+    reply.raw.once('close', () => {
+      s.stats.inFlight -= 1;
+    });
     const raw = typeof req.body === 'string' ? req.body : '';
 
     let eventId = String(req.headers['x-event-id'] ?? '');

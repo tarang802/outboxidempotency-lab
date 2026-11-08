@@ -114,6 +114,101 @@ export async function lease(tx: Tx, ids: number[], opts: ClaimOptions): Promise<
   });
 }
 
+export interface FairClaimOptions extends ClaimOptions {
+  /** Consecutive failures at which the breaker is open; after the pause one probe is allowed. */
+  breakerThreshold: number;
+}
+
+/**
+ * Fair claiming, so one bad endpoint cannot starve the others:
+ *
+ * - round robin: endpoints are visited least-recently-claimed first, and the
+ *   claim budget is dealt out one delivery per endpoint per round
+ * - concurrency cap: an endpoint never has more than max_concurrency leased
+ *   deliveries across all workers (its row is locked while we count)
+ * - breaker: a paused endpoint is skipped; once the pause ends it is
+ *   half-open and gets a single probe until a success closes it
+ *
+ * Workers lock endpoint rows with SKIP LOCKED, so concurrent workers spread
+ * across different endpoints instead of queueing on the same one.
+ */
+export async function claimFair(db: Db, opts: FairClaimOptions): Promise<ClaimedDelivery[]> {
+  return withTx(db, async (tx) => {
+    await sweepExhaustedLeases(tx, opts.maxAttempts);
+    // At-capacity endpoints are filtered here only as a hint, so they do not
+    // crowd the LIMIT window; the authoritative count comes after the lock.
+    const { rows: locked } = await tx.query<{ id: string }>(
+      `SELECT e.id
+       FROM endpoints e
+       WHERE e.status = 'active'
+         AND (e.paused_until IS NULL OR e.paused_until <= now())
+         AND (SELECT count(*) FROM deliveries d
+              WHERE d.endpoint_id = e.id AND d.status IN ('pending', 'failed') AND d.lease_expires_at > now())
+             < CASE WHEN e.consecutive_failures >= $2 THEN 1 ELSE e.max_concurrency END
+         AND EXISTS (SELECT 1 FROM deliveries d WHERE d.endpoint_id = e.id AND ${DUE})
+       ORDER BY e.last_claimed_at NULLS FIRST, e.id
+       LIMIT $1
+       FOR UPDATE OF e SKIP LOCKED`,
+      [opts.limit, opts.breakerThreshold],
+    );
+    if (locked.length === 0) return [];
+
+    // A fresh statement sees every lease committed by whoever held these locks
+    // before us; the first statement's snapshot may predate them.
+    const { rows: counted } = await tx.query<{ id: string; slots: number }>(
+      `SELECT e.id,
+              CASE WHEN e.consecutive_failures >= $2 THEN 1 ELSE e.max_concurrency END
+              - (SELECT count(*)::int FROM deliveries d
+                 WHERE d.endpoint_id = e.id AND d.status IN ('pending', 'failed')
+                   AND d.lease_expires_at > clock_timestamp()) AS slots
+       FROM endpoints e
+       WHERE e.id = ANY($1::uuid[])`,
+      [locked.map((e) => e.id), opts.breakerThreshold],
+    );
+    const slotsById = new Map(counted.map((c) => [c.id, c.slots]));
+    const endpoints = locked
+      .map((e) => ({ id: e.id, slots: slotsById.get(e.id) ?? 0 }))
+      .filter((e) => e.slots > 0);
+    if (endpoints.length === 0) return [];
+
+    // Deal the budget out one per endpoint per round.
+    const share = new Map(endpoints.map((e) => [e.id, 0]));
+    let budget = opts.limit;
+    for (let dealt = true; budget > 0 && dealt; ) {
+      dealt = false;
+      for (const e of endpoints) {
+        if (budget === 0) break;
+        if (share.get(e.id)! < e.slots) {
+          share.set(e.id, share.get(e.id)! + 1);
+          budget -= 1;
+          dealt = true;
+        }
+      }
+    }
+
+    const ids: number[] = [];
+    const served: string[] = [];
+    for (const e of endpoints) {
+      const n = share.get(e.id)!;
+      if (n === 0) continue;
+      const { rows } = await tx.query<{ id: number }>(
+        `SELECT d.id FROM deliveries d
+         WHERE d.endpoint_id = $1 AND ${DUE}
+         ORDER BY d.next_attempt_at, d.id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED`,
+        [e.id, n],
+      );
+      if (rows.length > 0) served.push(e.id);
+      ids.push(...rows.map((r) => r.id));
+    }
+    if (served.length > 0) {
+      await tx.query('UPDATE endpoints SET last_claimed_at = clock_timestamp() WHERE id = ANY($1::uuid[])', [served]);
+    }
+    return lease(tx, ids, opts);
+  });
+}
+
 /** Oldest-due-first across all endpoints. No per-endpoint limits. */
 export async function claimFifo(db: Db, opts: ClaimOptions): Promise<ClaimedDelivery[]> {
   return withTx(db, async (tx) => {

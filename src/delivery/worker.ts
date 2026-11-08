@@ -4,7 +4,7 @@ import { failpoint, isCrash } from '../failpoints.js';
 import { sleep, startLoop, type Loop } from '../loop.js';
 import { signRequest } from '../signing/index.js';
 import { DEFAULT_BACKOFF, fullJitterDelay, type BackoffOptions } from './backoff.js';
-import { claimFifo, type ClaimOptions, type ClaimedDelivery } from './claim.js';
+import { claimFair, claimFifo, type ClaimOptions, type ClaimedDelivery } from './claim.js';
 
 export interface WorkerOptions {
   workerId?: string;
@@ -19,9 +19,24 @@ export interface WorkerOptions {
   /** Deliveries older than this go dead on their next failure. */
   maxAgeMs?: number;
   backoff?: BackoffOptions;
+  /**
+   * Round-robin claiming, per-endpoint concurrency caps and the breaker.
+   * Off means oldest-due-first across all endpoints (kept for comparison).
+   */
+  fairness?: boolean;
+  breaker?: BreakerOptions;
   random?: () => number;
   onError?: (err: unknown) => void;
 }
+
+export interface BreakerOptions {
+  /** Consecutive failed attempts that open the breaker. */
+  threshold: number;
+  /** How long an open breaker pauses the endpoint before a half-open probe. */
+  cooldownMs: number;
+}
+
+export const DEFAULT_BREAKER: BreakerOptions = { threshold: 10, cooldownMs: 30_000 };
 
 type Resolved = Required<Omit<WorkerOptions, 'onError'>> & Pick<WorkerOptions, 'onError'>;
 
@@ -36,6 +51,8 @@ function resolve(opts: WorkerOptions): Resolved {
     maxAttempts: opts.maxAttempts ?? 8,
     maxAgeMs: opts.maxAgeMs ?? 24 * 60 * 60 * 1000,
     backoff: opts.backoff ?? DEFAULT_BACKOFF,
+    fairness: opts.fairness ?? true,
+    breaker: opts.breaker ?? DEFAULT_BREAKER,
     random: opts.random ?? Math.random,
     onError: opts.onError,
   };
@@ -120,7 +137,26 @@ export async function recordOutcome(db: Db, d: ClaimedDelivery, o: SendOutcome, 
          WHERE id = $1 AND lease_owner = $2 AND attempt_count = $3`,
         [d.id, opts.workerId, d.attemptNo],
       );
+      if (opts.fairness) {
+        await tx.query(
+          `UPDATE endpoints SET consecutive_failures = 0, paused_until = NULL
+           WHERE id = $1 AND (consecutive_failures <> 0 OR paused_until IS NOT NULL)`,
+          [d.endpointId],
+        );
+      }
       return;
+    }
+    if (opts.fairness) {
+      // Opens at the threshold; every failure while open or half-open re-arms the pause.
+      await tx.query(
+        `UPDATE endpoints
+         SET consecutive_failures = consecutive_failures + 1,
+             paused_until = CASE WHEN consecutive_failures + 1 >= $2
+                                 THEN now() + make_interval(secs => $3::double precision / 1000)
+                                 ELSE paused_until END
+         WHERE id = $1`,
+        [d.endpointId, opts.breaker.threshold, opts.breaker.cooldownMs],
+      );
     }
     const delayMs = fullJitterDelay(d.attemptNo, opts.backoff, opts.random);
     await tx.query(
@@ -149,14 +185,15 @@ async function attempt(db: Db, d: ClaimedDelivery, opts: Resolved): Promise<void
   }
 }
 
-function claimOptions(opts: Resolved, limit: number): ClaimOptions {
-  return { workerId: opts.workerId, limit, leaseMs: opts.leaseMs, maxAttempts: opts.maxAttempts };
+function claim(db: Db, opts: Resolved, limit: number): Promise<ClaimedDelivery[]> {
+  const base: ClaimOptions = { workerId: opts.workerId, limit, leaseMs: opts.leaseMs, maxAttempts: opts.maxAttempts };
+  return opts.fairness ? claimFair(db, { ...base, breakerThreshold: opts.breaker.threshold }) : claimFifo(db, base);
 }
 
 /** One claim, send and record cycle. Returns how many deliveries were attempted. */
 export async function deliverDue(db: Db, options: WorkerOptions = {}): Promise<number> {
   const opts = resolve(options);
-  const batch = await claimFifo(db, claimOptions(opts, opts.concurrency));
+  const batch = await claim(db, opts, opts.concurrency);
   await Promise.all(batch.map((d) => attempt(db, d, opts)));
   return batch.length;
 }
@@ -174,7 +211,7 @@ export function startWorker(db: Db, options: WorkerOptions = {}): Loop {
       let claimed = 0;
       if (free > 0) {
         try {
-          const batch = await claimFifo(db, claimOptions(opts, free));
+          const batch = await claim(db, opts, free);
           claimed = batch.length;
           for (const d of batch) {
             const p: Promise<void> = attempt(db, d, opts).finally(() => inflight.delete(p));

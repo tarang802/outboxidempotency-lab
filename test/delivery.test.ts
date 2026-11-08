@@ -19,6 +19,8 @@ const fast: WorkerOptions = {
   leaseMs: 2_000,
   maxAttempts: 6,
   backoff: { baseMs: 10, capMs: 40 },
+  // Breaker behaviour has its own tests; keep it out of the way here.
+  breaker: { threshold: 1_000, cooldownMs: 1_000 },
 };
 
 beforeAll(async () => {
