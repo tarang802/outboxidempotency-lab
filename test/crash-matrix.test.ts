@@ -197,7 +197,7 @@ describe('crash matrix', () => {
       await endpoint('r2');
       await seedOrders(db.pool, N);
       failpoints.arm('relay.during_fanout', { times: Infinity, probability: 0.5 });
-      await drain(5);
+      await drain(2);
       const r = record({
         point: 'during fan-out',
         system: 'atomic relay',
@@ -278,7 +278,9 @@ describe('crash matrix', () => {
     it('network: Toxiproxy cuts the endpoint reply after the receiver did the work', async (ctx) => {
       if (!toxiproxy) return ctx.skip();
       await toxi.proxy('lab_receiver', '0.0.0.0:58080', `host.docker.internal:${receiver.port}`);
-      await toxi.addToxic('lab_receiver', { name: 'cut', type: 'limit_data', toxicity: 0.3, attributes: { bytes: 1 } });
+      // Every connection dies after 500 bytes of replies, a couple of answers in. A
+      // per-connection probability would inject nothing when keep-alive reuses a few lucky ones.
+      await toxi.addToxic('lab_receiver', { name: 'cut', type: 'limit_data', toxicity: 1, attributes: { bytes: 500 } });
       await endpoint('r3', {}, 'http://localhost:58080/hooks/r3');
       await seedOrders(db.pool, N);
       await drain();
@@ -291,6 +293,7 @@ describe('crash matrix', () => {
         duplicates: receiver.stats('r3').duplicateDeliveries,
         doubleEffects: await doubleEffects(),
       });
+      expect(r.duplicates).toBeGreaterThan(0);
       expect(r.lost).toBe(0);
       expect(r.doubleEffects).toBe(0);
     });

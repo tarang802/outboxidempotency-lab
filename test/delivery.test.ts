@@ -225,14 +225,16 @@ describe('guarantee: duplicate deliveries carry the same event ID', () => {
     const e = await endpoint('dup');
     await seedOrders(db.pool, 10);
     failpoints.arm('delivery.after_response_before_record', { times: 4 });
-    run({ ...fast, timeoutMs: 1_500, leaseMs: 1_600 });
+    run({ ...fast, timeoutMs: 1_500, leaseMs: 2_000 });
     await waitFor(settled, { what: 'deliveries settled after crashes' });
 
     const s = receiver.stats('dup');
-    expect(s.duplicateDeliveries).toBe(4);
-    expect(s.dedupedSkips).toBe(4);
+    // Four crashes cause four duplicates. At-least-once allows more (a slow host
+    // can time out a request the endpoint did answer), but each must be deduped.
+    expect(s.duplicateDeliveries).toBeGreaterThanOrEqual(4);
+    expect(s.dedupedSkips).toBe(s.duplicateDeliveries);
     const arrivals = receiver.arrivals('dup');
-    expect(arrivals).toHaveLength(14);
+    expect(arrivals).toHaveLength(10 + s.duplicateDeliveries);
     expect(new Set(arrivals).size).toBe(10);
     // Every arrival's id is a real event id: duplicates are the same event, not new ones.
     const { rows } = await db.pool.query('SELECT event_id FROM outbox');
@@ -241,7 +243,9 @@ describe('guarantee: duplicate deliveries carry the same event ID', () => {
     // The receiver applied each effect once.
     expect(await count(db.pool, 'SELECT 1 FROM receiver_effects')).toBe(10);
     // The attempt log shows the lost attempts.
-    const lost = (await attemptsFor(e.id)).filter((a) => a.error === 'worker lost before recording the result');
-    expect(lost).toHaveLength(4);
+    const attempts = await attemptsFor(e.id);
+    expect(attempts.length).toBeGreaterThanOrEqual(arrivals.length);
+    const lost = attempts.filter((a) => a.error === 'worker lost before recording the result');
+    expect(lost.length).toBeGreaterThanOrEqual(4);
   });
 });

@@ -83,9 +83,10 @@ describe('relay fan-out', () => {
   it('a relay keeps going after random crashes and still fans out every event exactly once', async () => {
     await threeEndpoints();
     await seedOrders(db.pool, 100);
+    // 50 batches: enough chances that a run with no crash is about 1 in 50 million.
     failpoints.arm('relay.during_fanout', { times: Infinity, probability: 0.3 });
 
-    const relay = startRelay(db.pool, { batchSize: 10, pollMs: 1 });
+    const relay = startRelay(db.pool, { batchSize: 2, pollMs: 1 });
     const deadline = Date.now() + 20_000;
     while ((await count(db.pool, 'SELECT 1 FROM outbox WHERE published_at IS NULL')) > 0) {
       if (Date.now() > deadline) throw new Error('relay did not drain the outbox');

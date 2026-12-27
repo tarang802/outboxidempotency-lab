@@ -34,14 +34,14 @@ Produced by `make test-failure` (or `npm run test:failure`), from [test/crash-ma
 |---|---|---|---:|---:|---:|
 | after commit, before response | idempotency key | 50 failpoint crashes | 0 | 0 | 0 |
 | after commit, before response | baseline: no key | 50 failpoint crashes | 0 | 0 | 50 |
-| after commit, before response | idempotency key | 41 Toxiproxy response cuts | 0 | 0 | 0 |
-| during fan-out | atomic relay | 16 failpoint crashes | 0 | 0 | 0 |
-| during fan-out | baseline: send, then mark | 43 failpoint crashes | 0 | 43 | 0 |
-| after endpoint replied, before recording | event id + dedupe | 16 failpoint crashes | 0 | 16 | 0 |
-| after endpoint replied, before recording | baseline: no consumer dedupe | 24 failpoint crashes | 0 | 24 | 24 |
-| after endpoint replied, before recording | event id + dedupe | 6 Toxiproxy reply cuts | 0 | 6 | 0 |
-| consumer after effect, before dedupe | same transaction | 19 failpoint crashes | 0 | 19 | 0 |
-| consumer after effect, before dedupe | baseline: separate commits | 14 failpoint crashes | 0 | 14 | 14 |
+| after commit, before response | idempotency key | 53 Toxiproxy response cuts | 0 | 0 | 0 |
+| during fan-out | atomic relay | 26 failpoint crashes | 0 | 0 | 0 |
+| during fan-out | baseline: send, then mark | 48 failpoint crashes | 0 | 48 | 0 |
+| after endpoint replied, before recording | event id + dedupe | 27 failpoint crashes | 0 | 27 | 0 |
+| after endpoint replied, before recording | baseline: no consumer dedupe | 22 failpoint crashes | 0 | 22 | 22 |
+| after endpoint replied, before recording | event id + dedupe | 22 Toxiproxy reply cuts | 0 | 22 | 0 |
+| consumer after effect, before dedupe | same transaction | 14 failpoint crashes | 0 | 14 | 0 |
+| consumer after effect, before dedupe | baseline: separate commits | 22 failpoint crashes | 0 | 22 | 22 |
 
 The duplicate window between an endpoint's reply and the worker recording it cannot be closed. It is made harmless instead: stable event IDs plus a consumer dedupe table written in the same transaction as the effect.
 

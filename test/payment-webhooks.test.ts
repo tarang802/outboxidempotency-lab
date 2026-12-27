@@ -57,7 +57,7 @@ describe('case study: payment webhooks with processed_events', () => {
   });
 
   it('many payments with random crashes and redeliveries: every wallet credited exactly once', async () => {
-    failpoints.arm('consumer.after_effect_before_dedupe', { times: Infinity, probability: 0.2 });
+    failpoints.arm('consumer.after_effect_before_dedupe', { times: Infinity, probability: 0.4 });
     const provider = new FakeProvider(url, SECRET, { maxRetries: 50, spuriousRedeliveryRate: 0.3 });
     await Promise.all(
       Array.from({ length: 40 }, (_, i) => {
