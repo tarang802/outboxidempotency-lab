@@ -25,19 +25,19 @@ export default async function setup(): Promise<void> {
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
   try {
-    // Leftovers from interrupted runs.
+    // Leftovers from interrupted runs. Slots first: a database with a logical slot cannot be dropped.
+    const slots = await admin.query<{ slot_name: string }>(
+      "SELECT slot_name FROM pg_replication_slots WHERE slot_name LIKE 'lab_t_%'",
+    );
+    for (const { slot_name } of slots.rows) {
+      await admin.query('SELECT pg_drop_replication_slot($1)', [slot_name]).catch(() => {});
+    }
     const stale = await admin.query<{ datname: string }>(
       "SELECT datname FROM pg_database WHERE datname LIKE 'lab_t_%' OR datname = $1",
       [TEMPLATE_DB],
     );
     for (const { datname } of stale.rows) {
       await admin.query(`DROP DATABASE IF EXISTS "${datname}" WITH (FORCE)`);
-    }
-    const slots = await admin.query<{ slot_name: string }>(
-      "SELECT slot_name FROM pg_replication_slots WHERE slot_name LIKE 'lab_t_%'",
-    );
-    for (const { slot_name } of slots.rows) {
-      await admin.query('SELECT pg_drop_replication_slot($1)', [slot_name]).catch(() => {});
     }
     await admin.query(`CREATE DATABASE "${TEMPLATE_DB}"`);
   } finally {
