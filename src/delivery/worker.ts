@@ -213,6 +213,10 @@ export function startWorker(db: Db, options: WorkerOptions = {}): Loop {
   const opts = resolve(options);
   return startLoop(async (signal) => {
     const inflight = new Set<Promise<void>>();
+    // Claims serialize on the endpoint row lock, so claiming one slot at a time
+    // caps throughput at one claim round trip per delivery. Wait for a quarter
+    // of the slots to free up (or for the worker to go idle) and claim those together.
+    const minBatch = Math.max(1, Math.floor(opts.concurrency / 4));
     let lastSweep = 0;
     while (!signal.aborted) {
       if (Date.now() - lastSweep >= SWEEP_EVERY_MS) {
@@ -220,8 +224,9 @@ export function startWorker(db: Db, options: WorkerOptions = {}): Loop {
         await sweepExhaustedLeases(db, opts.maxAttempts).catch((err) => opts.onError?.(err));
       }
       const free = opts.concurrency - inflight.size;
+      const shouldClaim = free >= minBatch || inflight.size === 0;
       let claimed = 0;
-      if (free > 0) {
+      if (shouldClaim) {
         try {
           const batch = await claim(db, opts, free);
           claimed = batch.length;
@@ -233,8 +238,10 @@ export function startWorker(db: Db, options: WorkerOptions = {}): Loop {
           opts.onError?.(err);
         }
       }
-      if (inflight.size >= opts.concurrency) await Promise.race(inflight);
-      else if (claimed === 0) await sleep(opts.pollMs, signal);
+      if (!shouldClaim || claimed === 0) {
+        // Wake on the next completion or the poll interval, whichever comes first.
+        await Promise.race(inflight.size > 0 ? [sleep(opts.pollMs, signal), ...inflight] : [sleep(opts.pollMs, signal)]);
+      }
     }
     await Promise.allSettled(inflight);
   });
