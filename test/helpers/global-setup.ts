@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { migrate } from '../../src/db/migrate.js';
+import { connectAdmin } from './db.js';
 import { ADMIN_URL, TEMPLATE_DB, dbUrl } from './urls.js';
 
 async function waitForPostgres(): Promise<void> {
@@ -22,8 +23,7 @@ async function waitForPostgres(): Promise<void> {
 
 export default async function setup(): Promise<void> {
   await waitForPostgres();
-  const admin = new pg.Client({ connectionString: ADMIN_URL });
-  await admin.connect();
+  const admin = await connectAdmin();
   try {
     // Leftovers from interrupted runs. Slots first: a database with a logical slot cannot be dropped.
     const slots = await admin.query<{ slot_name: string }>(

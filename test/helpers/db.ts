@@ -10,11 +10,49 @@ export interface TestDb {
   drop(): Promise<void>;
 }
 
+/**
+ * An admin connection. Docker Desktop's port forwarding occasionally accepts a
+ * connection and then stalls it for 30 s, so give up early and dial again.
+ */
+export async function connectAdmin(): Promise<pg.Client> {
+  for (let tries = 1; ; tries++) {
+    const client = new pg.Client({ connectionString: ADMIN_URL, connectionTimeoutMillis: 5_000 });
+    client.on('error', () => {});
+    try {
+      await client.connect();
+      return client;
+    } catch (err) {
+      await client.end().catch(() => {});
+      if (tries === 5) throw err;
+    }
+  }
+}
+
+/**
+ * Open connections up front: SCRAM auth on a burst of new connections is slow
+ * enough to trip short delivery timeouts in the first test. Retries a stalled
+ * connection for the same reason as connectAdmin.
+ */
+async function warm(pool: Db, target: number): Promise<void> {
+  const held: pg.PoolClient[] = [];
+  let resets = 0;
+  try {
+    while (held.length < target) {
+      const opened = await Promise.allSettled(Array.from({ length: target - held.length }, () => pool.connect()));
+      for (const o of opened) if (o.status === 'fulfilled') held.push(o.value);
+      for (const o of opened) {
+        if (o.status === 'rejected' && (o.reason?.code !== 'ECONNRESET' || ++resets > 5)) throw o.reason;
+      }
+    }
+  } finally {
+    for (const c of held) c.release();
+  }
+}
+
 /** A fresh, migrated database cloned from the template. One per test file. */
 export async function createTestDb(poolSize = 40): Promise<TestDb> {
   const name = `lab_t_${randomBytes(4).toString('hex')}`;
-  const admin = new pg.Client({ connectionString: ADMIN_URL });
-  await admin.connect();
+  const admin = await connectAdmin();
   try {
     await admin.query(`CREATE DATABASE "${name}" TEMPLATE "${TEMPLATE_DB}"`);
   } finally {
@@ -22,17 +60,14 @@ export async function createTestDb(poolSize = 40): Promise<TestDb> {
   }
   const url = dbUrl(name);
   const pool = createPool(url, poolSize);
-  // Open connections up front: SCRAM auth on a burst of new connections is slow
-  // enough to trip short delivery timeouts in the first test.
-  await Promise.all(Array.from({ length: Math.min(poolSize, 20) }, () => pool.query('SELECT 1')));
+  await warm(pool, Math.min(poolSize, 20));
   return {
     name,
     url,
     pool,
     async drop() {
       await pool.end();
-      const a = new pg.Client({ connectionString: ADMIN_URL });
-      await a.connect();
+      const a = await connectAdmin();
       try {
         await a.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
       } finally {
