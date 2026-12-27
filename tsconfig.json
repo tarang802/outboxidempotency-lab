@@ -16,5 +16,5 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["src", "test", "experiments", "vitest.config.ts"]
+  "include": ["src", "test", "experiments", "examples", "vitest.config.ts"]
 }
